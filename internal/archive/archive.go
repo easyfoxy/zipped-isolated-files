@@ -93,7 +93,10 @@ func entryPath(target string, f *zip.File) (string, error) {
 		return "", fmt.Errorf("unsupported entry type in archive: %s", f.Name)
 	}
 	path := filepath.Join(target, f.Name)
-	if path != target && !strings.HasPrefix(path, target+string(os.PathSeparator)) {
+	// Rel also works when target is a root ("/" or `E:\`), which already ends
+	// in a separator.
+	rel, err := filepath.Rel(target, path)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
 		return "", fmt.Errorf("illegal path in archive: %s", f.Name)
 	}
 	return path, nil

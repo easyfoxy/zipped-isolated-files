@@ -22,7 +22,7 @@ Every vault verifies itself: it carries a **key ID** in its header and a **SHA-2
 - **Two factors, offline:** the vault (`<stem>.zif`) is separate from its random key file (`<stem>.zifkey.txt`). The AES key is derived from the password **and** the key file secret, so without the key file an offline password guess is impossible.
 - **Compress, then encrypt:** the archive (Deflate) is encrypted in 64 KiB records, so file names and folder structure are not visible in the vault.
 - **Self-verifying vaults:** SHA-256 trailer over the whole file (checked first, no password needed) and a 4-byte key ID that tells a wrong key file from a wrong password.
-- **Safe extraction:** every record is verified before any file is written; protection against path traversal (Zip-Slip), symlink following and overwriting existing files; atomic writes with rollback.
+- **Safe extraction:** every record is verified before any file is written; protection against path traversal (Zip-Slip), symlink following and overwriting existing files; the vault is written atomically, and unfinished output is removed after an error or Ctrl+C (not after a forced kill or power loss).
 - **Fast:** AES uses the CPU's AES instructions, hundreds of MiB/s on a single thread.
 
 ## How it works

@@ -144,6 +144,9 @@ func Decompress(src, dest, keyArg string) error {
 		if err == nil {
 			err = decompressSingleFile(filepath.Join(src, n), dest, password, key)
 		}
+		if errors.Is(err, ErrInterrupted) {
+			return err // stop here; vaults already unpacked are kept
+		}
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "  [!] Failed %s: %v\n", n, err)
 			failed++

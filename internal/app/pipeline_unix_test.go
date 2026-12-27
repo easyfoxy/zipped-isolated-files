@@ -174,6 +174,35 @@ func TestInterruptCleansUp(t *testing.T) {
 	}
 }
 
+func TestInterruptDuringDecompress(t *testing.T) {
+	base := t.TempDir()
+	src := filepath.Join(base, "a.txt")
+	if err := os.WriteFile(src, []byte("data"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	vault, keyPath, _, err := compressItem(src, filepath.Join(base, "v"), "", testPassword)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, err := zcrypt.LoadKeyFile(keyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	testHookOpened = func() {
+		syscall.Kill(os.Getpid(), syscall.SIGINT)
+		time.Sleep(200 * time.Millisecond) // let the signal be delivered
+	}
+	defer func() { testHookOpened = nil }()
+
+	out := filepath.Join(base, "out")
+	if err := decompressSingleFile(vault, out, testPassword, key); !errors.Is(err, ErrInterrupted) {
+		t.Fatalf("error = %v, want ErrInterrupted", err)
+	}
+	if _, err := os.Lstat(filepath.Join(out, "a.txt")); !os.IsNotExist(err) {
+		t.Fatalf("a file was left behind (Lstat error = %v)", err)
+	}
+}
+
 // randReader fills buffers with random bytes without importing crypto/rand
 // under a second name in the test file above.
 type randReader struct{}

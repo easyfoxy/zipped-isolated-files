@@ -98,7 +98,7 @@ func run() error {
 func main() {
 	if err := run(); err != nil {
 		if errors.Is(err, app.ErrInterrupted) {
-			fmt.Fprintln(os.Stderr, "Interrupted. Temporary files and the new key file were removed.")
+			fmt.Fprintln(os.Stderr, "Interrupted. Unfinished output was removed.")
 			os.Exit(130)
 		}
 		fmt.Fprintf(os.Stderr, "Error: %v\n", err)

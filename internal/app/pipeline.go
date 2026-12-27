@@ -36,12 +36,56 @@ func isInside(child, parent string) bool {
 	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(os.PathSeparator)))
 }
 
-// ErrInterrupted is returned when a compression is cancelled with Ctrl+C.
-// All temporary files and the key file of that run have been removed.
+// ErrInterrupted is returned when a run is cancelled with Ctrl+C. The files
+// that the cancelled step had created have been removed.
 var ErrInterrupted = errors.New("interrupted")
 
 // testHookReady, when set by a test, is called once Ctrl+C handling is active.
 var testHookReady func()
+
+// testHookOpened, when set by a test, is called after a vault was opened and
+// before it is extracted.
+var testHookOpened func()
+
+// watchInterrupt sets the returned flag on Ctrl+C or SIGTERM, so the caller
+// can stop and clean up. A second signal quits at once, without cleanup.
+// Call stop when the protected work is over.
+func watchInterrupt() (flag *atomic.Bool, stop func()) {
+	flag = new(atomic.Bool)
+	sigs := make(chan os.Signal, 2)
+	signal.Notify(sigs, os.Interrupt, syscall.SIGTERM)
+	done := make(chan struct{})
+	go func() {
+		select {
+		case <-sigs:
+			flag.Store(true)
+			fmt.Fprintln(os.Stderr, "\nInterrupted: cleaning up (press Ctrl+C again to quit at once)...")
+			select {
+			case <-sigs:
+				os.Exit(130)
+			case <-done:
+			}
+		case <-done:
+		}
+	}()
+	return flag, func() {
+		signal.Stop(sigs)
+		close(done)
+	}
+}
+
+// cancelReaderAt makes an extraction stop soon after Ctrl+C was pressed.
+type cancelReaderAt struct {
+	r    io.ReaderAt
+	flag *atomic.Bool
+}
+
+func (c cancelReaderAt) ReadAt(p []byte, off int64) (int, error) {
+	if c.flag.Load() {
+		return 0, ErrInterrupted
+	}
+	return c.r.ReadAt(p, off)
+}
 
 // cancelWriter makes a long write stop soon after Ctrl+C was pressed.
 type cancelWriter struct {
@@ -119,29 +163,10 @@ func compressItem(srcPath, destDir, keyTarget string, password []byte) (vaultPat
 	}()
 
 	// Ctrl+C (or SIGTERM) must not leave a key file or a half-written vault
-	// behind: note the request, stop at the next safe point, and let the
-	// cleanup above remove everything. A second Ctrl+C quits at once.
-	var interrupted atomic.Bool
-	sigs := make(chan os.Signal, 2)
-	signal.Notify(sigs, os.Interrupt, syscall.SIGTERM)
-	stopWatch := make(chan struct{})
-	go func() {
-		select {
-		case <-sigs:
-			interrupted.Store(true)
-			fmt.Fprintln(os.Stderr, "\nInterrupted: cleaning up (press Ctrl+C again to quit at once)...")
-			select {
-			case <-sigs:
-				os.Exit(130)
-			case <-stopWatch:
-			}
-		case <-stopWatch:
-		}
-	}()
-	defer func() {
-		signal.Stop(sigs)
-		close(stopWatch)
-	}()
+	// behind: stop at the next safe point and let the cleanup above remove
+	// everything.
+	interrupted, stopWatch := watchInterrupt()
+	defer stopWatch()
 	if testHookReady != nil {
 		testHookReady()
 	}
@@ -157,6 +182,12 @@ func compressItem(srcPath, destDir, keyTarget string, password []byte) (vaultPat
 	}
 	created = append(created, kPath)
 	if _, err = kf.WriteString(key.Text()); err != nil {
+		kf.Close()
+		return "", "", summary, err
+	}
+	// The vault cannot be opened without the key, so make sure the key is on
+	// disk before the vault is.
+	if err = kf.Sync(); err != nil {
 		kf.Close()
 		return "", "", summary, err
 	}
@@ -181,7 +212,7 @@ func compressItem(srcPath, destDir, keyTarget string, password []byte) (vaultPat
 	if interrupted.Load() {
 		return "", "", summary, ErrInterrupted
 	}
-	summary, err = archive.ZipReport(realSrc, cancelWriter{enc, &interrupted})
+	summary, err = archive.ZipReport(realSrc, cancelWriter{enc, interrupted})
 	if interrupted.Load() {
 		return "", "", summary, ErrInterrupted
 	}
@@ -211,12 +242,25 @@ func compressItem(srcPath, destDir, keyTarget string, password []byte) (vaultPat
 }
 
 func decompressSingleFile(archivePath, destDir string, password []byte, key *zcrypt.KeyConfig) error {
+	interrupted, stopWatch := watchInterrupt()
+	defer stopWatch()
+
 	v, err := zcrypt.OpenVault(archivePath, password, key)
 	if err != nil {
 		return fmt.Errorf("decryption failed: %v", err)
 	}
 	defer v.Close()
-	if err := archive.Unzip(v, v.Size(), destDir); err != nil {
+	if testHookOpened != nil {
+		testHookOpened()
+	}
+	if interrupted.Load() {
+		return ErrInterrupted
+	}
+	// On any error Unzip removes what it has written so far.
+	if err := archive.Unzip(cancelReaderAt{v, interrupted}, v.Size(), destDir); err != nil {
+		if interrupted.Load() {
+			return ErrInterrupted
+		}
 		return fmt.Errorf("extraction failed: %v", err)
 	}
 	return nil
@@ -275,7 +319,7 @@ func (kf *keyFinder) scan() {
 			continue
 		}
 		if info, err := e.Info(); err != nil || !info.Mode().IsRegular() || info.Size() > 64<<10 {
-			continue // a key file is about 10 KB; skip anything else
+			continue // a key file is under 1 KB; 64 KiB is a generous limit
 		}
 		if k, err := zcrypt.LoadKeyFile(filepath.Join(kf.dir, e.Name())); err == nil {
 			kf.byID[k.ID()] = k
